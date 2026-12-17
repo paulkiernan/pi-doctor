@@ -120,7 +120,7 @@ test('configuration contents and parser errors are not disclosed', (t) => {
 
 test('invalid arguments exit with usage status', (t) => {
   const dir = home(t);
-  for (const args of [['--unknown'], ['--home'], ['unexpected'], ['--json', 'extra']]) {
+  for (const args of [['--unknown'], ['--home'], ['unexpected'], ['--json', 'extra'], ['--installed'], ['--pi-package', 'file']]) {
     const result = spawnSync(process.execPath, [cli, ...args], { encoding: 'utf8', timeout: 5000, env: { ...process.env, HOME: dir } });
     assert.ifError(result.error);
     assert.equal(result.status, 2, `arguments: ${args.join(' ')}; stderr: ${result.stderr}`);
@@ -133,6 +133,90 @@ test('Pi patterns and model specs without effort do not require exact matching',
   put(dir, workflows, { defaultTokenBudget: null });
   put(dir, tiers, { tiers: { small: 'm', big: 'p/model' } });
   json(run(dir, '--json'), 0, true);
+});
+
+test('a broken optional symlink fails instead of looking unconfigured', (t) => {
+  const dir = home(t);
+  healthy(dir);
+  rmSync(join(dir, tiers));
+  symlinkSync('missing', join(dir, tiers));
+  const { checks } = json(run(dir, '--json'), 1, false);
+  assert.ok(checks.some(c => c.id === 'model-tiers' && /symlink/.test(c.message)));
+});
+
+test('a dangling workflow directory fails but an empty linked directory only warns', (t) => {
+  const dir = home(t);
+  put(dir, agent, fixtures[agent]);
+  symlinkSync('target', join(dir, '.pi/workflows'));
+  json(run(dir, '--json'), 1, false);
+  mkdirSync(join(dir, '.pi/target'));
+  json(run(dir, '--json'), 0, true);
+});
+
+const piPath = '.local/share/pi-npm/lib/node_modules/@earendil-works/pi-coding-agent/package.json';
+const npmPath = '.pi/agent/npm/node_modules/@demo/plugin/package.json';
+const headPath = '.pi/agent/git/github.com/example/skill/.git/HEAD';
+function installed(t) {
+  const dir = home(t);
+  healthy(dir);
+  put(dir, 'profile.json', { pi: '1.10.0' });
+  put(dir, piPath, { name: '@earendil-works/pi-coding-agent', version: '1.10.0' });
+  put(dir, agent, { ...fixtures[agent], packages: [
+    { source: 'npm:@demo/plugin@1.2.3' }, `git:github.com/example/skill@${'a'.repeat(40)}`,
+  ] });
+  put(dir, npmPath, { name: '@demo/plugin', version: '1.2.3' });
+  put(dir, headPath, `${'a'.repeat(40)}\n`);
+  return { dir, args: ['--json', '--installed', join(dir, 'profile.json')] };
+}
+
+test('configured skill roots flag missing paths, duplicate directories and broken children', (t) => {
+  const { dir, args } = installed(t);
+  put(dir, agent, { ...fixtures[agent], skills: ['~/one', '~/two'] });
+  put(dir, 'one/demo/SKILL.md', 'demo');
+  json(run(dir, ...args), 1, false);
+  put(dir, 'two/demo/SKILL.md', 'demo');
+  const { checks } = json(run(dir, ...args), 0, true);
+  assert.ok(checks.some(c => c.id === 'agent.skills[1]' && c.status === 'warn'));
+  symlinkSync('missing', join(dir, 'one/broken'));
+  json(run(dir, ...args), 1, false);
+});
+
+test('matching installed pins pass, including alternate Pi metadata path', (t) => {
+  const { dir, args } = installed(t);
+  const { checks } = json(run(dir, ...args), 0, true);
+  for (const id of ['installed.pi', 'agent.packages[0]', 'agent.packages[1]']) {
+    assert.ok(checks.some(c => c.id === id && c.status === 'pass'));
+  }
+  put(dir, 'custom.json', { name: '@earendil-works/pi-coding-agent', version: '1.10.0' });
+  rmSync(join(dir, piPath));
+  json(run(dir, ...args, '--pi-package', join(dir, 'custom.json')), 0, true);
+});
+
+for (const [path, drift] of [
+  [piPath, { name: '@earendil-works/pi-coding-agent', version: '1.9.0' }],
+  [npmPath, { name: '@demo/plugin', version: '1.2.4' }],
+  [headPath, 'b'.repeat(40)],
+  ['profile.json', { pi: 'latest' }],
+]) {
+  test(`installed mode detects missing files and drift: ${path}`, (t) => {
+    const { dir, args } = installed(t);
+    rmSync(join(dir, path));
+    json(run(dir, ...args), 1, false);
+    put(dir, path, drift);
+    json(run(dir, ...args), 1, false);
+    json(run(dir, '--json'), 0, true);
+  });
+}
+
+test('unsupported sources and symbolic HEAD warn without leaking values', (t) => {
+  const { dir, args } = installed(t);
+  put(dir, headPath, 'ref: refs/heads/PRIVATE_SENTINEL');
+  put(dir, agent, { ...fixtures[agent], packages: [
+    'npm:../PRIVATE_SENTINEL@1.2.3', `git:github.com/example/skill@${'a'.repeat(40)}`,
+  ] });
+  const result = run(dir, ...args);
+  assert.equal(json(result, 0, true).checks.filter(c => c.status === 'warn').length, 2);
+  assert.doesNotMatch(result.stdout + result.stderr, /PRIVATE_SENTINEL/);
 });
 
 test('healthy symlinked configuration files are accepted', (t) => {
