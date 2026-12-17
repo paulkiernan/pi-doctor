@@ -1,20 +1,20 @@
 #!/usr/bin/env node
-import { readFileSync, statSync } from 'node:fs';
+import { lstatSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
+import { checkInstalled } from '../lib/installed.mjs';
 
-const usage = 'Usage: pi-doctor [--home DIR] [--json] [--help]';
-let home = homedir();
+const usage = 'Usage: pi-doctor [--home DIR] [--installed PROFILE.json [--pi-package package.json]] [--json] [--help]';
+const paths = new Map();
 let json = false;
 let help = false;
-let seenHome = false;
+const pathFlags = ['--home', '--installed', '--pi-package'];
 for (let i = 2; i < process.argv.length; i++) {
   const arg = process.argv[i];
   if (arg === '--json') json = true;
   else if (arg === '--help') help = true;
-  else if (arg === '--home' && !seenHome && process.argv[i + 1] && !process.argv[i + 1].startsWith('--')) {
-    home = process.argv[++i];
-    seenHome = true;
+  else if (pathFlags.includes(arg) && !paths.has(arg) && process.argv[i + 1] && !process.argv[i + 1].startsWith('--')) {
+    paths.set(arg, process.argv[++i]);
   } else {
     console.error(usage);
     process.exit(2);
@@ -25,10 +25,24 @@ if (help) {
   process.exit(0);
 }
 
+if (paths.has('--pi-package') && !paths.has('--installed')) {
+  console.error(usage);
+  process.exit(2);
+}
+const home = paths.get('--home') ?? homedir();
 const checks = [];
 const add = (id, status, message) => checks.push({ id, status, message });
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const text = value => typeof value === 'string' && value.trim().length > 0;
+function brokenLink(path) {
+  // A missing child of a working Stow link is not itself a broken link.
+  while (dirname(path) !== path) {
+    const entry = lstatSync(path, { throwIfNoEntry: false });
+    if (entry) return entry.isSymbolicLink() && !statSync(path, { throwIfNoEntry: false });
+    path = dirname(path);
+  }
+  return false;
+}
 function load(id, path, required) {
   let content;
   try {
@@ -39,7 +53,8 @@ function load(id, path, required) {
     }
     content = readFileSync(path, 'utf8');
   } catch (error) {
-    if (error.code === 'ENOENT' && !required) add(id, 'warn', 'Optional file is missing or its link is broken.');
+    if (error.code === 'ENOENT' && brokenLink(path)) add(id, 'fail', 'Broken configuration symlink. Restore its target.');
+    else if (error.code === 'ENOENT' && !required) add(id, 'warn', 'Optional file is missing.');
     else add(id, 'fail', error.code === 'ENOENT' ? 'Required file is missing.' : 'File could not be read.');
     return null;
   }
@@ -82,6 +97,9 @@ if (tiersFile) {
   const { tiers } = tiersFile;
   const valid = object(tiers) && Object.entries(tiers).every(([key, value]) => text(key) && text(value));
   add('model-tiers.entries', valid ? 'pass' : 'fail', valid ? 'Tier map has string entries; models not resolved.' : 'Expected a tiers object mapping names to non-empty strings.');
+}
+if (paths.has('--installed')) {
+  checkInstalled({ home, agent, profile: paths.get('--installed'), piPackage: paths.get('--pi-package'), load, add });
 }
 const ok = !checks.some(check => check.status === 'fail');
 if (json) console.log(JSON.stringify({ ok, checks }));
