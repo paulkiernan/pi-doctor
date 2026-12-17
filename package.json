@@ -1,0 +1,9 @@
+{
+  "name": "pi-doctor",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Offline checks for Pi and pi-dynamic-workflows configuration",
+  "bin": { "pi-doctor": "bin/pi-doctor.mjs" },
+  "engines": { "node": ">=22" },
+  "scripts": { "test": "node --test" }
+}
